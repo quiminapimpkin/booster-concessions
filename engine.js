@@ -4,7 +4,7 @@
  */
 "use strict";
 (function () {
-  const BUILD = "2026.10.09-0723";
+  const BUILD = "2026.12.13-1401";
   const PAYMENTS = ["cash", "card", "other"];
   const SAMPLE_MENU = [
     ["Hot Dog", "Food", 3.0, 0.85, 0, 20], ["Nachos", "Food", 3.5, 1.05, 0, 15], ["Pretzel", "Food", 3.0, 0.9, 0, 10],
@@ -19,7 +19,7 @@
   const money = x => Math.round((Number(x) + 1e-9) * 100) / 100;
   const round = (x, n) => { const p = Math.pow(10, n); return Math.round((x + 1e-9) * p) / p; };
   const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-  const COMBO_DISCOUNT = 1.0; // $ off per combo; a combo is any 3 items on one order
+  const HALF_OFF_PCT = 50; // the "50% off" button: takes this % off the menu items on an order (donations are never discounted)
 
   function num(body, key, o = {}) {
     let v = body[key];
@@ -189,11 +189,13 @@
     }
     let total = money(rows.reduce((a, [, q, p]) => a + money(p * q), 0));
     const normal = rows.filter(r => !r[0].open_price);
-    const combos = num(body, "combos", { def: 0, min: 0, max: 999, int: true });
-    if (combos > Math.floor(normal.reduce((a, r) => a + r[1], 0) / 3)) bad("A combo needs 3 items. Add more items or remove a combo discount.");
-    const discount = money(combos * COMBO_DISCOUNT);
-    if (discount > money(normal.reduce((a, [, q, p]) => a + money(p * q), 0)) + 1e-9) bad("The combo discount is larger than the order");
-    const shares = allocateDiscount(normal.map(([, q, p]) => Math.round(money(p * q) * 100)), Math.round(discount * 100));
+    const pct = num(body, "discount_pct", { def: 0, min: 0, max: 100 });
+    if (pct !== 0 && pct !== HALF_OFF_PCT) bad("Unknown discount");
+    if (pct && !normal.length) bad("50% off needs at least one menu item. Donations aren't discounted.");
+    const grosses = normal.map(([, q, p]) => Math.round(money(p * q) * 100));
+    const discountCents = Math.floor(grosses.reduce((a, b) => a + b, 0) * pct / 100);   // rounds down, so an odd cent stays in the total
+    const discount = money(discountCents / 100);
+    const shares = allocateDiscount(grosses, discountCents);
     let k = 0; const alloc = rows.map(r => (r[0].open_price ? 0 : shares[k++]));
     total = money(total - discount);
     let tendered = null;
@@ -202,7 +204,7 @@
       if (tendered + 1e-9 < total) bad("Cash received is less than the total");
     }
     const ev = activeEvent(), sid = nid("sale");
-    DB.sales.push({ id: sid, ts: nowStr(), event_id: ev ? ev.id : null, payment: body.payment, total, tendered, voided: 0, void_ts: null, combos, discount });
+    DB.sales.push({ id: sid, ts: nowStr(), event_id: ev ? ev.id : null, payment: body.payment, total, tendered, voided: 0, void_ts: null, combos: 0, discount, discount_pct: pct });
     rows.forEach(([it, qty, price], i) => {
       DB.lines.push({ id: nid("line"), sale_id: sid, item_id: it.id, name: it.name, qty, price, cost: it.cost, disc: alloc[i] / 100 });
       if (!it.open_price) it.stock -= qty;
@@ -232,7 +234,7 @@
     rows.sort((a, b) => b.id - a.id);
     return rows.slice(0, Math.min(parseInt(q.limit || 200, 10), 1000)).map(s => {
       const ls = lbs.get(s.id) || [];
-      return { ...s, combos: s.combos || 0, discount: s.discount || 0, event_name: s.event_id !== null ? evName.get(s.event_id) || null : null,
+      return { ...s, combos: s.combos || 0, discount: s.discount || 0, discount_pct: s.discount_pct || 0, event_name: s.event_id !== null ? evName.get(s.event_id) || null : null,
         lines: ls.map(l => ({ item_id: l.item_id, name: l.name, qty: l.qty, price: l.price, cost: l.cost, disc: l.disc || 0 })), cogs: round(ls.reduce((a, l) => a + l.qty * l.cost, 0), 2) };
     });
   }
@@ -395,7 +397,7 @@
     const writeoffs = money(moves.filter(m => m.kind === "waste" || m.kind === "count").reduce((a, m) => a + m.amount, 0));
     const purchases = money(moves.filter(m => m.kind === "purchase").reduce((a, m) => a + m.amount, 0));
     const totals = { revenue, cogs: cost, gross_profit: gross, margin: revenue ? round(gross / revenue * 100, 1) : 0, transactions: txns, units,
-      avg_sale: txns ? money(revenue / txns) : 0, discounts: money(sales.reduce((a, s) => a + (s.discount || 0), 0)), combos: sales.reduce((a, s) => a + (s.combos || 0), 0), donations: money(donations), donation_count: donationCount, writeoffs, net_profit: money(gross - writeoffs), purchases, cash_result: money(revenue - purchases) };
+      avg_sale: txns ? money(revenue / txns) : 0, discounts: money(sales.reduce((a, s) => a + (s.discount || 0), 0)), combos: sales.reduce((a, s) => a + (s.combos || 0), 0), half_off_orders: sales.filter(s => (s.discount_pct || 0) > 0).length, donations: money(donations), donation_count: donationCount, writeoffs, net_profit: money(gross - writeoffs), purchases, cash_result: money(revenue - purchases) };
 
     const group = (keyFn) => { const m = new Map(); for (const s of sales) { const k = keyFn(s); if (!m.has(k)) m.set(k, []); m.get(k).push(s); } return m; };
     const sum = (arr, f) => arr.reduce((a, x) => a + f(x), 0);
@@ -459,7 +461,7 @@
     const evName = new Map(DB.events.map(e => [e.id, e.name])), itemName = new Map(DB.items.map(i => [i.id, i.name]));
     if (kind === "sales") {
       const sales = new Map(DB.sales.map(s => [s.id, s]));
-      return csv(["sale_id", "time", "event", "payment", "item", "qty", "price", "unit_cost", "line_total", "combo_discount", "line_profit", "voided"],
+      return csv(["sale_id", "time", "event", "payment", "item", "qty", "price", "unit_cost", "line_total", "discount", "line_profit", "voided"],
         DB.lines.slice().sort((a, b) => a.sale_id - b.sale_id || a.id - b.id).map(l => { const s = sales.get(l.sale_id);
           return [l.sale_id, s.ts, evName.get(s.event_id) || "", s.payment, l.name, l.qty, l.price, l.cost, r4(l.qty * l.price), l.disc || 0, r4(l.qty * l.price - (l.disc || 0) - l.qty * l.cost), s.voided]; }));
     }
