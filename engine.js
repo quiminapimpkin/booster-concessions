@@ -4,7 +4,7 @@
  */
 "use strict";
 (function () {
-  const BUILD = "2026.12.13-1401";
+  const BUILD = "2026.12.13-1410";
   const PAYMENTS = ["cash", "card", "other"];
   const SAMPLE_MENU = [
     ["Hot Dog", "Food", 3.0, 0.85, 0, 20], ["Nachos", "Food", 3.5, 1.05, 0, 15], ["Pretzel", "Food", 3.0, 0.9, 0, 10],
@@ -580,5 +580,22 @@
     return r;
   }
 
-  window.BCLocal = { ready, handle, exportFile, build: BUILD };
+  // Update handling for the installed app. The service worker serves the cached copy, so a new version is downloaded in
+  // the background and only shows up on a later launch. This (1) asks for an update check whenever the app comes back to the
+  // foreground, and (2) reloads onto the new version as soon as it takes over, but only when isIdle() says nothing is in progress.
+  function watchUpdates(isIdle) {
+    if (!("serviceWorker" in navigator)) return;
+    const hadController = !!navigator.serviceWorker.controller;   // false on the very first install: nothing to replace
+    let reloading = false;
+    const tryReload = () => {
+      if (reloading) return;
+      if (isIdle()) { reloading = true; location.reload(); } else setTimeout(tryReload, 4000);
+    };
+    navigator.serviceWorker.addEventListener("controllerchange", () => { if (hadController) tryReload(); });
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") navigator.serviceWorker.getRegistration().then(r => r && r.update()).catch(() => {});
+    });
+  }
+
+  window.BCLocal = { ready, handle, exportFile, build: BUILD, watchUpdates };
 })();

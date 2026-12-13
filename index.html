@@ -1331,6 +1331,12 @@ if (LOCAL) {
   if (["register", "inventory", "sales"].includes(h)) showTab(h);   // Till / Reports / Data need the PIN, so a bookmark can't skip it
 })();
 </script>
-<script>if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js").catch(function () {});</script>
+<script>
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("sw.js").catch(function () {});
+  // update itself when a new version is published, but never in the middle of an order or while a dialog is open
+  BCLocal.watchUpdates(function () { return cartEmpty() && !document.querySelector("dialog[open]"); });
+}
+</script>
 </body>
 </html>
